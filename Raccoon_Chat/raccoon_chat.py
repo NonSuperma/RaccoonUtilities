@@ -2,6 +2,7 @@ import sys
 import os
 import json
 import time
+import hashlib
 import ctypes
 import re
 import locale
@@ -189,6 +190,8 @@ class AppConfig:
 	api_key: str = field(init=False)
 	history_file: Path = Path("chat_history.json")
 	config_file: Path = Path("config.json")
+	# Persisted window geometry (e.g. "1024x768+100+100") to restore size/position
+	window_geometry: Optional[str] = None
 	theme: Theme = field(default_factory=Theme)
 	models: List[str] = field(default_factory=lambda: [
 		'gemini-3.6-flash',
@@ -209,6 +212,7 @@ class AppConfig:
 	thinking_levels: List[str] = field(default_factory=lambda: ["LOW", "MEDIUM", "HIGH"])
 	thinking_level: str = "MEDIUM"
 	is_paid_tier: bool = True
+	usd_to_pln_rate: float = 4.0
 
 	def __post_init__(self) -> None:
 		key_file = Path("api_key.txt")
@@ -233,6 +237,9 @@ class AppConfig:
 				self.frequency_penalty = data.get("frequency_penalty", self.frequency_penalty)
 				self.thinking_level = data.get("thinking_level", self.thinking_level)
 				self.is_paid_tier = data.get("is_paid_tier", self.is_paid_tier)
+				self.usd_to_pln_rate = data.get("usd_to_pln_rate", self.usd_to_pln_rate)
+				# Load persisted window geometry if present
+				self.window_geometry = data.get("window_geometry", self.window_geometry)
 			except Exception:
 				pass
 
@@ -247,7 +254,9 @@ class AppConfig:
 			"presence_penalty": self.presence_penalty,
 			"frequency_penalty": self.frequency_penalty,
 			"thinking_level": self.thinking_level,
-			"is_paid_tier": self.is_paid_tier
+			"is_paid_tier": self.is_paid_tier,
+			"usd_to_pln_rate": self.usd_to_pln_rate,
+			"window_geometry": self.window_geometry
 		}
 		self.config_file.write_text(json.dumps(data, indent=2), encoding='utf-8')
 
@@ -295,6 +304,11 @@ class AppConfig:
 			cost_out_usd = 0.30  # $0.30 per 1M output tokens
 			cache_in_usd = 0.01875  # $0.01875 per 1M cached input tokens
 			cache_creation_usd = 3.75  # $3.75 per 1M cache creation tokens
+
+		if "2.5" in model_lower or "2.0" in model_lower:
+			cache_min_tokens = 2048
+		else:
+			cache_min_tokens = 4096
 		
 		# Storage/Cache hourly cost (per 1M tokens)
 		storage_cost_ph_usd = cache_in_usd  # Use cached token rate for storage cost
@@ -308,7 +322,8 @@ class AppConfig:
 			"cost_out": cost_out_usd,
 			"cost_cache_in": cache_in_usd,
 			"cost_cache_creation": cache_creation_usd,
-			"cost_storage_ph": storage_cost_ph_usd
+			"cost_storage_ph": storage_cost_ph_usd,
+			"cache_min_tokens": cache_min_tokens
 		}
 
 
@@ -428,6 +443,8 @@ class Formatter:
 
 
 class GeminiManager:
+	CACHE_TAIL_MESSAGES = 6
+
 	def __init__(self, config: AppConfig) -> None:
 		self.config = config
 		self.client = genai.Client(api_key=self.config.api_key)
@@ -435,6 +452,10 @@ class GeminiManager:
 		self.current_session_id: Optional[str] = None
 		self.active_chat = None
 		self.current_cache = None
+		self.current_cache_signature = ""
+		self.current_cache_tokens = 0
+		self.current_cache_min_tokens = 0
+		self.current_cache_status = "Inactive"
 		self.usage_tracker = UsageTracker()
 		self.is_compressing = False
 		self.load_history()
@@ -505,30 +526,75 @@ class GeminiManager:
 			self._init_chat_object()
 
 	def _build_cache_contents(self, session_data: dict) -> str:
-		c = session_data["config"]
-		return (
-			f"AI Config: {c['ai_config']}\n"
-			f"Personality: {c['personality']}\n"
-			f"Appearance: {c['appearance']}\n"
-			f"Context: {c['context']}\n"
-			f"Summary: {session_data.get('summary', '')}"
-		)
+		parts = []
+		session_type = session_data.get("type", "normal")
+		history = session_data.get("history", [])
+		cached_history = history[:-self.CACHE_TAIL_MESSAGES] if len(history) > self.CACHE_TAIL_MESSAGES else []
+
+		parts.append(f"Session Type: {session_type}")
+		if session_type == "roleplay":
+			c = session_data.get("config", {})
+			parts.extend([
+				f"AI Config: {c.get('ai_config', '')}",
+				f"Personality: {c.get('personality', '')}",
+				f"Appearance: {c.get('appearance', '')}",
+				f"Context: {c.get('context', '')}",
+				f"Summary: {session_data.get('summary', '')}"
+			])
+
+		if cached_history:
+			parts.append("Conversation Transcript:")
+			for msg in cached_history:
+				role = str(msg.get("role", "unknown")).upper()
+				content = str(msg.get("content", "")).strip()
+				if content:
+					parts.append(f"{role}: {content}")
+
+		return "\n".join(parts).strip()
+
+	def _estimate_tokens(self, text: str) -> int:
+		return max(0, len(text) // 4)
 
 	def _update_context_cache(self) -> None:
 		session_data = self.chat_sessions.get(self.current_session_id)
-		if not session_data or session_data.get("type") != "roleplay":
+		if not session_data:
 			if self.current_cache:
 				with suppress(Exception):
 					self.client.caches.delete(name=self.current_cache.name)
-				self.current_cache = None
+			self.current_cache = None
+			self.current_cache_signature = ""
+			self.current_cache_tokens = 0
+			self.current_cache_min_tokens = 0
+			self.current_cache_status = "Inactive"
+			return
+
+		cache_text = self._build_cache_contents(session_data)
+		cache_tokens = self._estimate_tokens(cache_text)
+		cache_min_tokens = self.config.get_model_caps(self.config.current_model)["cache_min_tokens"]
+		cache_signature = hashlib.sha256(
+			f"{self.config.current_model}\n{cache_text}".encode("utf-8")
+		).hexdigest()
+
+		self.current_cache_tokens = cache_tokens
+		self.current_cache_min_tokens = cache_min_tokens
+
+		if cache_tokens < cache_min_tokens:
+			self.current_cache_status = f"Warming up ({cache_tokens:,}/{cache_min_tokens:,} est. tokens)"
+			if self.current_cache:
+				with suppress(Exception):
+					self.client.caches.delete(name=self.current_cache.name)
+			self.current_cache = None
+			self.current_cache_signature = cache_signature
+			return
+
+		if self.current_cache and self.current_cache_signature == cache_signature:
+			self.current_cache_status = f"Active ({self.current_cache.name})"
 			return
 
 		if self.current_cache:
 			with suppress(Exception):
 				self.client.caches.delete(name=self.current_cache.name)
 			self.current_cache = None
-
-		cache_text = self._build_cache_contents(session_data)
 
 		try:
 			self.current_cache = self.client.caches.create(
@@ -538,30 +604,41 @@ class GeminiManager:
 					ttl="300s"
 				)
 			)
+			self.current_cache_signature = cache_signature
+			self.current_cache_status = f"Active ({self.current_cache.name})"
 		except Exception:
 			self.current_cache = None
+			self.current_cache_signature = cache_signature
+			self.current_cache_status = f"Cache creation failed ({cache_tokens:,}/{cache_min_tokens:,} est. tokens)"
 
 	def get_cache_stats(self) -> dict:
 		session = self.chat_sessions.get(self.current_session_id, {})
+		text = self._build_cache_contents(session) if session else ""
+		estimated_tokens = self._estimate_tokens(text)
+		caps = self.config.get_model_caps(self.config.current_model)
+		min_tokens = caps["cache_min_tokens"]
 		is_rp = session.get("type") == "roleplay"
 
-		if not is_rp or not self.current_cache:
+		if not self.current_cache:
+			status = self.current_cache_status
+			if not status or status == "Inactive":
+				if estimated_tokens >= min_tokens and text:
+					status = f"Ready ({estimated_tokens:,}/{min_tokens:,} est. tokens)"
+				elif text:
+					status = f"Warming up ({estimated_tokens:,}/{min_tokens:,} est. tokens)"
+				else:
+					status = "Inactive"
 			return {
-				"status": "Inactive (Normal Chat or Text Too Short)",
-				"tokens": 0,
+				"status": status,
+				"tokens": estimated_tokens,
 				"expires": "N/A",
 				"cost_ph": 0.0
 			}
 
-		text = self._build_cache_contents(session)
-		estimated_tokens = len(text) // 4
-
-		caps = self.config.get_model_caps(self.config.current_model)
 		cost_usd_ph = (estimated_tokens / 1000000) * caps.get("cost_storage_ph", 1.0)
 		
-		# Convert USD to PLN using current exchange rate (≈4.0 PLN per USD as of 2025)
-		usd_to_pln_rate = 4.0
-		cost_pln_ph = cost_usd_ph * usd_to_pln_rate
+		# Convert USD to PLN using exchange rate from config
+		cost_pln_ph = cost_usd_ph * self.config.usd_to_pln_rate
 
 		return {
 			"status": f"Active ({self.current_cache.name})",
@@ -657,15 +734,10 @@ class GeminiManager:
 
 		session_data = self.chat_sessions[self.current_session_id]
 
-		if session_data["type"] == "roleplay":
-			if self.current_cache:
-				config_kwargs["cached_content"] = self.current_cache.name
-				history_source = session_data["history"][-6:]
-			else:
-				config_kwargs["system_instruction"] = self._build_cache_contents(session_data)
-				history_source = session_data["history"][-6:]
-
-			if session_data.get("summarized_index", 1) <= 1:
+		if self.current_cache:
+			config_kwargs["cached_content"] = self.current_cache.name
+			history_source = session_data["history"][-self.CACHE_TAIL_MESSAGES:]
+			if session_data["type"] == "roleplay" and session_data.get("summarized_index", 1) <= 1:
 				if session_data["history"] and session_data["history"][0] not in history_source:
 					history_source.insert(0, session_data["history"][0])
 		else:
@@ -740,6 +812,7 @@ class GeminiManager:
 			{"role": "ai", "content": ai_text}
 		])
 		self.save_history()
+		self._update_context_cache()
 		self.compress_history(self.current_session_id)
 
 
@@ -781,6 +854,13 @@ class ChatUI:
 		self.sidebar_visible = True
 		self.current_edit_box = None
 		self.settings_popup = None
+		self.overview_popup = None
+		self.rename_popup = None
+		self.edit_message_popup = None
+		self.rp_setup_popup = None
+		self.rp_edit_popup = None
+		self.avatar_popup = None
+		self.color_picker_popup = None
 		# Job ID for delayed hiding of image panel buttons
 		self._image_hide_job = None
 		# For hover status text restore
@@ -824,15 +904,72 @@ class ChatUI:
 
 	def toggle_app_visibility(self, _: Any = None) -> str:
 		if self.is_app_hidden:
-			self.root.deiconify()
-			self.root.focus_force()
+			self._set_app_windows_visible(True)
 			self.is_app_hidden = False
 		else:
-			self.root.withdraw()
+			self._set_app_windows_visible(False)
 			self.is_app_hidden = True
 		return "break"
 
-	def on_app_close(self) -> None:
+	def _iter_app_windows(self) -> List[tk.Misc]:
+		windows: List[tk.Misc] = []
+
+		def collect(widget: tk.Misc) -> None:
+			for child in widget.winfo_children():
+				if isinstance(child, (tk.Tk, tk.Toplevel)):
+					windows.append(child)
+				collect(child)
+
+		collect(self.root)
+		return windows
+
+	def _set_app_windows_visible(self, visible: bool) -> None:
+		windows = [self.root] + [w for w in self._iter_app_windows() if w is not self.root]
+		for window in windows:
+			try:
+				if visible:
+					window.deiconify()
+					window.lift()
+				else:
+					with suppress(Exception):
+						window.grab_release()
+					window.withdraw()
+			except Exception:
+				pass
+		if visible:
+			with suppress(Exception):
+				self.root.focus_force()
+
+	def _register_popup(self, name: str, window: tk.Toplevel) -> tk.Toplevel:
+		def clear_popup(_: Any = None) -> None:
+			current = getattr(self, name, None)
+			if current is window:
+				setattr(self, name, None)
+
+		setattr(self, name, window)
+		window.bind("<Destroy>", clear_popup, add="+")
+		return window
+
+	def _focus_popup(self, name: str) -> bool:
+		popup = getattr(self, name, None)
+		if popup and popup.winfo_exists():
+			popup.deiconify()
+			popup.lift()
+			popup.focus_set()
+			return True
+		setattr(self, name, None)
+		return False
+
+	def on_app_close(self, _: Any = None) -> None:
+		# Persist current window geometry so it can be restored next launch
+		try:
+			w = self.root.winfo_width()
+			h = self.root.winfo_height()
+			x = self.root.winfo_x()
+			y = self.root.winfo_y()
+			self.config.window_geometry = f"{w}x{h}+{x}+{y}"
+		except Exception:
+			pass
 		self.config.save_config()
 		if self.manager.current_cache:
 			cache_name = self.manager.current_cache.name
@@ -855,12 +992,32 @@ class ChatUI:
 
 		screen_width = self.root.winfo_screenwidth()
 		screen_height = self.root.winfo_screenheight()
-		window_width = int(screen_width * 0.6)
-		window_height = int(screen_height * 0.6)
-		center_x = int((screen_width - window_width) / 2)
-		center_y = int((screen_height - window_height) / 2)
+		# Default size: 60% of screen
+		default_width = int(screen_width * 0.6)
+		default_height = int(screen_height * 0.6)
+		# Try to restore saved geometry if present and valid
+		applied = False
+		geom = getattr(self.config, 'window_geometry', None)
+		if geom:
+			m = re.match(r"(\d+)x(\d+)\+(-?\d+)\+(-?\d+)", geom)
+			if m:
+				w, h, x, y = map(int, m.groups())
+				# clamp to reasonable bounds
+				w = max(600, min(w, screen_width))
+				h = max(400, min(h, screen_height))
+				x = max(0, min(x, screen_width - w))
+				y = max(0, min(y, screen_height - h))
+				try:
+					self.root.geometry(f"{w}x{h}+{x}+{y}")
+					applied = True
+				except Exception:
+					applied = False
 
-		self.root.geometry(f"{window_width}x{window_height}+{center_x}+{center_y}")
+		if not applied:
+			center_x = int((screen_width - default_width) / 2)
+			center_y = int((screen_height - default_height) / 2)
+			self.root.geometry(f"{default_width}x{default_height}+{center_x}+{center_y}")
+
 		self.root.configure(bg=self.theme.bg_main)
 		self.root.after(100, self._force_taskbar_icon)
 
@@ -945,6 +1102,10 @@ class ChatUI:
 		self.delete_chat_btn = tk.Button(self.btn_frame, text="- Delete Chat", bg=self.theme.bg_input,
 		                                 fg=self.theme.fg_accent, bd=0, command=self.delete_chat)
 		self.delete_chat_btn.pack(fill=tk.X, padx=5, pady=2)
+
+		self.export_chat_btn = tk.Button(self.btn_frame, text="Export", bg=self.theme.bg_input,
+		                                 fg=self.theme.fg_accent, bd=0, command=self.export_chat)
+		self.export_chat_btn.pack(fill=tk.X, padx=5, pady=2)
 
 
 		self.settings_frame = tk.Frame(self.sidebar, bg=self.theme.bg_panel)
@@ -1033,11 +1194,12 @@ class ChatUI:
 			w.bind("<Leave>", self._on_image_panel_leave)
 
 	def pick_avatars(self) -> None:
+		if self._focus_popup("avatar_popup"):
+			return
 		popup = tk.Toplevel(self.root)
 		popup.overrideredirect(True)
 		self.center_window(popup, 300, 160)
 		popup.configure(bg=self.theme.bg_panel, bd=1, relief=tk.SOLID)
-		popup.attributes("-topmost", True)
 
 		popup.bind("<ButtonPress-1>", lambda e: self.start_drag(e, popup))
 		popup.bind("<B1-Motion>", lambda e: self.do_drag(e, popup))
@@ -1066,6 +1228,7 @@ class ChatUI:
 		          command=pick_user).pack(fill=tk.X, padx=10, pady=(15, 5))
 		tk.Button(popup, text="Pick AI Avatar", bg=self.theme.bg_input, fg=self.theme.fg_text, bd=0,
 		          command=pick_ai).pack(fill=tk.X, padx=10, pady=5)
+		self._register_popup("avatar_popup", popup)
 		tk.Button(popup, text="Close", bg=self.theme.bg_button, fg=self.theme.fg_accent, bd=0,
 		          command=popup.destroy).pack(fill=tk.X, padx=10, pady=(15, 10))
 
@@ -1309,6 +1472,7 @@ class ChatUI:
 			(self.stats_label, "bg_panel", "fg_muted"),
 			(self.rename_chat_btn, "bg_input", "fg_accent"),
 			(self.delete_chat_btn, "bg_input", "fg_accent"),
+			(self.export_chat_btn, "bg_input", "fg_accent"),
 			(self.content_panes, "bg_main")
 		]
 
@@ -1390,10 +1554,8 @@ class ChatUI:
 			# Using current pricing: USD per 1M tokens, divided by 1,000,000 to convert
 			cost_usd = (in_tokens / 1000000 * caps["cost_in"]) + (out_tokens / 1000000 * caps["cost_out"])
 			
-			# Convert USD to PLN using current exchange rate (≈4.0 PLN per USD as of 2025)
-			# Adjust this rate as needed based on current rates
-			usd_to_pln_rate = 4.0
-			cost_pln = cost_usd * usd_to_pln_rate
+			# Convert USD to PLN using exchange rate from config
+			cost_pln = cost_usd * self.config.usd_to_pln_rate
 			
 			self.stats_label.config(text=f"Session Cost: {cost_pln:.5f} PLN{compress_tag}", fg=color)
 		else:
@@ -1489,7 +1651,7 @@ class ChatUI:
 		self.root.bind("<Control-grave>", self.toggle_app_visibility)
 
 		for key in ("<Control-q>", "<Control-Q>"):
-			self.root.bind(key, self._safe_shortcut(lambda e: self.root.quit()))
+			self.root.bind(key, self._safe_shortcut(self.on_app_close))
 
 		for key in ("<Control-l>", "<Control-L>"):
 			self.root.bind(key, self._safe_shortcut(self.toggle_sidebar))
@@ -1606,9 +1768,90 @@ class ChatUI:
 			self.refresh_history_list()
 			self.refresh_chat_display()
 
+	def _safe_export_name(self, name: str) -> str:
+		clean_name = re.sub(r'[<>:"/\\|?*]+', "_", name).strip(" .")
+		return clean_name or "chat"
+
+	def _export_chat_name(self, sid: str, session_data: dict) -> str:
+		raw_name = session_data.get("name") or session_data.get("config", {}).get("name") or sid
+		return self._safe_export_name(str(raw_name))
+
+	def _downloads_dir(self) -> Path:
+		downloads_dir = Path.home() / "Downloads"
+		downloads_dir.mkdir(parents=True, exist_ok=True)
+		return downloads_dir
+
+	def _clean_export_value(self, value: Any) -> Any:
+		if isinstance(value, dict):
+			cleaned = {}
+			for key, item in value.items():
+				if key in {"summary", "summarized_index"}:
+					continue
+				key_lower = key.lower()
+				if key_lower in {"image_path", "user_avatar", "ai_avatar"}:
+					continue
+				if key_lower.endswith("_path") and "image" in key_lower:
+					continue
+				cleaned[key] = self._clean_export_value(item)
+			return cleaned
+		if isinstance(value, list):
+			return [self._clean_export_value(item) for item in value]
+		return value
+
+	def _message_content_to_text(self, content: Any) -> str:
+		if content is None:
+			return ""
+		if isinstance(content, str):
+			return content.strip()
+		if isinstance(content, list):
+			parts = []
+			for item in content:
+				if isinstance(item, dict):
+					text = item.get("text")
+					if text:
+						parts.append(str(text))
+				elif item is not None:
+					parts.append(str(item))
+			return "\n".join(parts).strip()
+		return str(content).strip()
+
+	def export_chat(self) -> None:
+		from tkinter import messagebox
+
+		selection = self.history_listbox.curselection()
+		sid = self.history_listbox.get(selection[0]) if selection else self.manager.current_session_id
+		if not sid:
+			return
+
+		session_data = self.manager.chat_sessions.get(sid)
+		if not session_data:
+			messagebox.showerror("Export Chat", "Selected chat could not be found.")
+			return
+
+		export_name = self._export_chat_name(sid, session_data)
+		export_dir = self._downloads_dir()
+		json_path = export_dir / f"{export_name}.json"
+		txt_path = export_dir / f"{export_name}-first_message.txt"
+
+		export_data = self._clean_export_value(session_data)
+		json_path.write_text(json.dumps(export_data, indent=2), encoding="utf-8")
+
+		first_message = ""
+		history = session_data.get("history", [])
+		if history:
+			first_message = self._message_content_to_text(history[0].get("content"))
+		if first_message:
+			txt_path.write_text(first_message, encoding="utf-8")
+		elif txt_path.exists():
+			txt_path.unlink()
+
+		messagebox.showinfo("Export Chat", f"Exported to:\n{json_path}")
+
 	def rename_chat_dialog(self) -> None:
 		selection = self.history_listbox.curselection()
 		if not selection:
+			return
+		if self._focus_popup("rename_popup"):
 			return
 
 		old_id = self.history_listbox.get(selection[0])
@@ -1616,7 +1859,6 @@ class ChatUI:
 		popup.overrideredirect(True)
 		self.center_window(popup, 300, 100)
 		popup.configure(bg=self.theme.bg_panel, bd=1, relief=tk.SOLID)
-		popup.attributes("-topmost", True)
 
 		popup.bind("<ButtonPress-1>", lambda e: self.start_drag(e, popup))
 		popup.bind("<B1-Motion>", lambda e: self.do_drag(e, popup))
@@ -1634,6 +1876,7 @@ class ChatUI:
 				self.refresh_history_list()
 			popup.destroy()
 
+		self._register_popup("rename_popup", popup)
 		entry.bind("<Return>", confirm)
 		entry.bind("<Escape>", lambda e: popup.destroy())
 
@@ -1643,13 +1886,14 @@ class ChatUI:
 
 		if target_idx == -1:
 			return
+		if self._focus_popup("edit_message_popup"):
+			return
 
 		old_text = session[target_idx]["content"]
 		popup = tk.Toplevel(self.root)
 		popup.overrideredirect(True)
 		self.center_window(popup, 600, 400)
 		popup.configure(bg=self.theme.bg_panel, bd=1, relief=tk.SOLID)
-		popup.attributes("-topmost", True)
 
 		popup.bind("<ButtonPress-1>", lambda e: self.start_drag(e, popup))
 		popup.bind("<B1-Motion>", lambda e: self.do_drag(e, popup))
@@ -1680,6 +1924,7 @@ class ChatUI:
 		tk.Button(btn_frame, text="Cancel", bg=self.theme.bg_input, fg=self.theme.fg_accent, bd=0,
 		          command=popup.destroy).pack(side=tk.RIGHT, padx=5)
 
+		self._register_popup("edit_message_popup", popup)
 		popup.bind("<Escape>", lambda e: popup.destroy())
 		self.current_edit_box.bind("<Shift-Return>", save_edit)
 		self.current_edit_box.bind("<KeyPress>", self.intercept_polish_chars)
@@ -1688,11 +1933,12 @@ class ChatUI:
 		self.apply_fonts()
 
 	def open_rp_setup(self, is_new: bool = False, auto_edit_first: bool = False) -> None:
+		if self._focus_popup("rp_setup_popup"):
+			return
 		popup = tk.Toplevel(self.root)
 		popup.overrideredirect(True)
 		self.center_window(popup, 1000, 900)
 		popup.configure(bg=self.theme.bg_panel, bd=1, relief=tk.SOLID)
-		popup.attributes("-topmost", True)
 
 		popup.bind("<ButtonPress-1>", lambda e: self.start_drag(e, popup))
 		popup.bind("<B1-Motion>", lambda e: self.do_drag(e, popup))
@@ -1726,11 +1972,12 @@ class ChatUI:
 		preview_labels = {}
 
 		def open_edit_window(key, label_text):
+			if self._focus_popup("rp_edit_popup"):
+				return
 			edit_popup = tk.Toplevel(popup)
 			edit_popup.overrideredirect(True)
 			self.center_window(edit_popup, 800, 600)
 			edit_popup.configure(bg=self.theme.bg_panel, bd=1, relief=tk.SOLID)
-			edit_popup.attributes("-topmost", True)
 
 			edit_popup.bind("<ButtonPress-1>", lambda e: self.start_drag(e, edit_popup))
 			edit_popup.bind("<B1-Motion>", lambda e: self.do_drag(e, edit_popup))
@@ -1767,6 +2014,7 @@ class ChatUI:
 			tk.Button(btn_frame, text="Cancel", bg=self.theme.bg_input, fg=self.theme.fg_accent, bd=0,
 			          command=edit_popup.destroy, width=15, height=2).pack(side=tk.RIGHT, padx=5)
 			
+			self._register_popup("rp_edit_popup", edit_popup)
 			edit_popup.bind("<Escape>", lambda e: edit_popup.destroy())
 			t_box.bind("<Shift-Return>", lambda e: save_field())
 
@@ -1888,19 +2136,18 @@ class ChatUI:
 		          padx=10).pack(side=tk.RIGHT, padx=20)
 		tk.Button(btn_frame, text="Cancel", bg=self.theme.bg_input, fg=self.theme.fg_accent, bd=0,
 		          command=popup.destroy, padx=10).pack(side=tk.RIGHT, padx=5)
+		self._register_popup("rp_setup_popup", popup)
 		popup.bind("<Escape>", lambda e: popup.destroy())
 
 	def open_settings_dialog(self, _: Any = None) -> None:
 		from tkinter import colorchooser
-		if self.settings_popup and self.settings_popup.winfo_exists():
-			self.settings_popup.focus_set()
+		if self._focus_popup("settings_popup"):
 			return
 
 		self.settings_popup = tk.Toplevel(self.root)
 		self.settings_popup.overrideredirect(True)
 		self.center_window(self.settings_popup, 850, 850)
 		self.settings_popup.configure(bg=self.theme.bg_panel, bd=1, relief=tk.SOLID)
-		self.settings_popup.attributes("-topmost", True)
 
 		self.settings_popup.bind("<ButtonPress-1>", lambda e: self.start_drag(e, self.settings_popup))
 		self.settings_popup.bind("<B1-Motion>", lambda e: self.do_drag(e, self.settings_popup))
@@ -1987,6 +2234,11 @@ class ChatUI:
 		think_cb = ttk.Combobox(f, textvariable=think_var, values=self.config.thinking_levels, state="readonly")
 		think_cb.pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=5)
 
+		f = make_row(model_settings_frame, "USD to PLN Rate:")
+		pln_rate_var = tk.StringVar(value=str(self.config.usd_to_pln_rate))
+		pln_rate_entry = tk.Entry(f, textvariable=pln_rate_var, bg=self.theme.bg_input, fg=self.theme.fg_text, bd=0, width=10)
+		pln_rate_entry.pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=5)
+
 		paid_tier_var = tk.BooleanVar(value=self.config.is_paid_tier)
 		paid_tier_cb = tk.Checkbutton(model_settings_frame, text="Paid Account (Hide RPM, Track Cost)", variable=paid_tier_var,
 		                              bg=self.theme.bg_panel, fg=self.theme.fg_text, selectcolor=self.theme.bg_input,
@@ -2019,6 +2271,10 @@ class ChatUI:
 			self.config.frequency_penalty = freq_scale.get()
 			self.config.thinking_level = think_var.get()
 			self.config.is_paid_tier = paid_tier_var.get()
+			try:
+				self.config.usd_to_pln_rate = float(pln_rate_var.get())
+			except ValueError:
+				self.config.usd_to_pln_rate = 4.0
 
 			new_theme_data = {name: var.get() for name, var in color_vars.items()}
 			self.config.theme = Theme.from_dict(new_theme_data)
@@ -2036,14 +2292,16 @@ class ChatUI:
 		          width=10).pack(side=tk.RIGHT, padx=20)
 		tk.Button(btn_frame, text="Cancel", bg=self.theme.bg_input, fg=self.theme.fg_accent, bd=0,
 		          command=self.settings_popup.destroy, width=10).pack(side=tk.RIGHT, padx=5)
+		self._register_popup("settings_popup", self.settings_popup)
 		self.settings_popup.bind("<Escape>", lambda e: self.settings_popup.destroy())
 
 	def open_overview_dialog(self, _: Any = None) -> None:
+		if self._focus_popup("overview_popup"):
+			return
 		popup = tk.Toplevel(self.root)
 		popup.overrideredirect(True)
 		self.center_window(popup, 400, 250)
 		popup.configure(bg=self.theme.bg_panel, bd=1, relief=tk.SOLID)
-		popup.attributes("-topmost", True)
 
 		popup.bind("<ButtonPress-1>", lambda e: self.start_drag(e, popup))
 		popup.bind("<B1-Motion>", lambda e: self.do_drag(e, popup))
@@ -2070,6 +2328,7 @@ class ChatUI:
 		tk.Button(btn_frame, text="Close", bg=self.theme.bg_input, fg=self.theme.fg_accent, bd=0,
 		          command=popup.destroy, width=10).pack(side=tk.RIGHT, padx=20)
 
+		self._register_popup("overview_popup", popup)
 		popup.bind("<Escape>", lambda e: popup.destroy())
 
 	def start_loading(self) -> None:
