@@ -195,7 +195,6 @@ class AppConfig:
 	theme: Theme = field(default_factory=Theme)
 	models: List[str] = field(default_factory=lambda: [
 		'gemini-3.6-flash',
-		'gemini-3.6-flash-lite',
 		'gemini-3.5-flash',
 		'gemini-3.1-flash-lite',
 		'gemini-2.5-flash',
@@ -242,6 +241,9 @@ class AppConfig:
 				self.window_geometry = data.get("window_geometry", self.window_geometry)
 			except Exception:
 				pass
+		self.models = [model for model in self.models if model != "gemini-3.6-flash-lite"]
+		if self.current_model not in self.models and self.models:
+			self.current_model = self.models[0]
 
 	def save_config(self) -> None:
 		data = {
@@ -555,6 +557,40 @@ class GeminiManager:
 	def _estimate_tokens(self, text: str) -> int:
 		return max(0, len(text) // 4)
 
+	def _is_model_not_found_error(self, error: Exception) -> bool:
+		message = str(error).lower()
+		return (
+			"not found for api version" in message or
+			"not supported for generatecontent" in message or
+			"404" in message and "not_found" in message or
+			"models/" in message and "not found" in message
+		)
+
+	def _get_fallback_model(self) -> Optional[str]:
+		for model in self.config.models:
+			if model != self.config.current_model:
+				return model
+		return None
+
+	def _switch_to_fallback_model(self, error: Exception) -> bool:
+		if not self._is_model_not_found_error(error):
+			return False
+
+		fallback_model = self._get_fallback_model()
+		if not fallback_model:
+			return False
+
+		self.config.current_model = fallback_model
+		self.config.save_config()
+		if self.current_cache:
+			with suppress(Exception):
+				self.client.caches.delete(name=self.current_cache.name)
+		self.current_cache = None
+		self.current_cache_signature = ""
+		self.current_cache_status = f"Switched to {fallback_model}"
+		self._init_chat_object()
+		return True
+
 	def _update_context_cache(self) -> None:
 		session_data = self.chat_sessions.get(self.current_session_id)
 		if not session_data:
@@ -680,14 +716,14 @@ class GeminiManager:
 
 
 				response = self.client.models.generate_content(
-					model='gemini-3.6-flash',
+					model=self.config.current_model,
 					contents=prompt
 				)
 
 				if getattr(response, 'usage_metadata', None):
 					self.usage_tracker.add_token_usage(
-						response.usage_metadata.prompt_token_count,
-						response.usage_metadata.candidates_token_count
+						response.usage_metadata.prompt_token_count or 0,
+						response.usage_metadata.candidates_token_count or 0
 					)
 
 				if response.text:
@@ -756,11 +792,16 @@ class GeminiManager:
 			for msg in valid_history
 		]
 
-		self.active_chat = self.client.chats.create(
-			model=self.config.current_model,
-			config=types.GenerateContentConfig(**config_kwargs),
-			history=formatted_history
-		)
+		try:
+			self.active_chat = self.client.chats.create(
+				model=self.config.current_model,
+				config=types.GenerateContentConfig(**config_kwargs),
+				history=formatted_history
+			)
+		except Exception as exc:
+			if self._switch_to_fallback_model(exc):
+				return
+			raise
 
 	def send_message(self, text: str, callback: Callable[[Optional[str], Optional[str]], None]) -> None:
 		if not self.usage_tracker.can_request(self.config.is_paid_tier):
@@ -777,29 +818,34 @@ class GeminiManager:
 				)
 
 		def task() -> None:
-			try:
-				response = self.active_chat.send_message(text)
+			for attempt in range(2):
+				try:
+					response = self.active_chat.send_message(text)
 
-				if getattr(response, 'usage_metadata', None):
-					self.usage_tracker.add_token_usage(
-						response.usage_metadata.prompt_token_count,
-						response.usage_metadata.candidates_token_count
-					)
+					if getattr(response, 'usage_metadata', None):
+						self.usage_tracker.add_token_usage(
+							response.usage_metadata.prompt_token_count or 0,
+							response.usage_metadata.candidates_token_count or 0
+						)
 
-				if response.text:
-					response_text = Formatter.format_quotes(response.text)
-				else:
-					finish_reason = getattr(response.candidates[0], 'finish_reason', "UNKNOWN") if getattr(response,
-					                                                                                       'candidates',
-					                                                                                       None) else "UNKNOWN"
-					response_text = f"[API Error: Empty Response. Finish Reason: {finish_reason}]"
+					if response.text:
+						response_text = Formatter.format_quotes(response.text)
+					else:
+						finish_reason = getattr(response.candidates[0], 'finish_reason', "UNKNOWN") if getattr(response,
+						                                                                                       'candidates',
+						                                                                                       None) else "UNKNOWN"
+						response_text = f"[API Error: Empty Response. Finish Reason: {finish_reason}]"
 
-				self._record_interaction(text, response_text)
-				callback(response_text, None)
+					self._record_interaction(text, response_text)
+					callback(response_text, None)
+					return
 
-			except Exception as e:
-				self._record_interaction(text, f"[API Error: {str(e)}]")
-				callback(None, str(e))
+				except Exception as e:
+					if attempt == 0 and self._switch_to_fallback_model(e):
+						continue
+					self._record_interaction(text, f"[API Error: {str(e)}]")
+					callback(None, str(e))
+					return
 
 		threading.Thread(target=task, daemon=True).start()
 
@@ -1188,8 +1234,12 @@ class ChatUI:
 		                           fg=self.theme.fg_accent, bd=0, command=self.clear_image)
 		self.clear_btn.pack(side=tk.RIGHT, padx=(2, 5), pady=5)
 
-		# Initially hidden: do not pack avatar_btn or img_btn_frame. Bindings will show/hide them.
-		for w in (self.image_panel, self.image_canvas, self.avatar_btn, self.img_btn_frame, self.upload_btn, self.clear_btn):
+		# Initially hidden: do not pack avatar_btn or img_btn_frame. Bindings show them only from the
+		# top hover zone of the image, which matches the space they occupy when visible.
+		self.image_canvas.bind("<Enter>", self._on_image_panel_motion)
+		self.image_canvas.bind("<Motion>", self._on_image_panel_motion)
+		self.image_canvas.bind("<Leave>", self._on_image_panel_leave)
+		for w in (self.avatar_btn, self.img_btn_frame, self.upload_btn, self.clear_btn):
 			w.bind("<Enter>", self._on_image_panel_enter)
 			w.bind("<Leave>", self._on_image_panel_leave)
 
@@ -1327,6 +1377,12 @@ class ChatUI:
 	def _show_image_buttons(self) -> None:
 		"""Show avatar and image upload buttons if they are not already displayed."""
 		try:
+			if getattr(self, '_image_hide_job', None):
+				try:
+					self.root.after_cancel(self._image_hide_job)
+				except Exception:
+					pass
+				self._image_hide_job = None
 			if not self.avatar_btn.winfo_ismapped():
 				# pack before the canvas so buttons appear above the image area
 				self.avatar_btn.pack(side=tk.TOP, fill=tk.X, padx=5, pady=5, before=self.image_canvas)
@@ -1345,30 +1401,58 @@ class ChatUI:
 		except Exception:
 			pass
 
-	def _on_image_panel_enter(self, event: Any) -> None:
-		if getattr(self, '_image_hide_job', None):
-			try:
-				self.root.after_cancel(self._image_hide_job)
-			except Exception:
-				pass
-			self._image_hide_job = None
-		self._show_image_buttons()
+	def _image_button_hover_height(self) -> int:
+		try:
+			return max(self.avatar_btn.winfo_reqheight() + self.img_btn_frame.winfo_reqheight() + 16, 72)
+		except Exception:
+			return 96
 
-	def _on_image_panel_leave(self, event: Any) -> None:
-		def _delayed_hide():
+	def _is_pointer_in_image_button_zone(self) -> bool:
+		try:
 			x_root = self.root.winfo_pointerx()
 			y_root = self.root.winfo_pointery()
 			widget = self.root.winfo_containing(x_root, y_root)
-			if widget and str(widget).startswith(str(self.image_panel)):
-				return
-			self._hide_image_buttons()
+		except Exception:
+			return False
 
+		if widget in (self.avatar_btn, self.img_btn_frame, self.upload_btn, self.clear_btn):
+			return True
+
+		if widget == self.image_canvas:
+			try:
+				return widget.winfo_pointery() - widget.winfo_rooty() <= self._image_button_hover_height()
+			except Exception:
+				return False
+
+		return False
+
+	def _schedule_hide_image_buttons(self) -> None:
 		try:
 			if getattr(self, '_image_hide_job', None):
 				self.root.after_cancel(self._image_hide_job)
 		except Exception:
 			pass
-		self._image_hide_job = self.root.after(200, _delayed_hide)
+		self._image_hide_job = self.root.after(120, self._maybe_hide_image_buttons)
+
+	def _maybe_hide_image_buttons(self) -> None:
+		self._image_hide_job = None
+		if self._is_pointer_in_image_button_zone():
+			return
+		self._hide_image_buttons()
+
+	def _on_image_panel_motion(self, event: Any) -> None:
+		if event.widget != self.image_canvas:
+			return
+		if event.y <= self._image_button_hover_height():
+			self._show_image_buttons()
+		elif not self._is_pointer_in_image_button_zone():
+			self._schedule_hide_image_buttons()
+
+	def _on_image_panel_enter(self, event: Any) -> None:
+		self._show_image_buttons()
+
+	def _on_image_panel_leave(self, event: Any) -> None:
+		self._schedule_hide_image_buttons()
 
 	def _on_toggle_enter(self, event: Any) -> None:
 		"""Show tooltip and set hand cursor on enter."""
