@@ -828,14 +828,13 @@ class GeminiManager:
 							response.usage_metadata.candidates_token_count or 0
 						)
 
-					if response.text:
-						response_text = Formatter.format_quotes(response.text)
-					else:
+					if not response.text:
 						finish_reason = getattr(response.candidates[0], 'finish_reason', "UNKNOWN") if getattr(response,
 						                                                                                       'candidates',
 						                                                                                       None) else "UNKNOWN"
-						response_text = f"[API Error: Empty Response. Finish Reason: {finish_reason}]"
+						raise RuntimeError(f"API returned empty response. Finish Reason: {finish_reason}")
 
+					response_text = Formatter.format_quotes(response.text)
 					self._record_interaction(text, response_text)
 					callback(response_text, None)
 					return
