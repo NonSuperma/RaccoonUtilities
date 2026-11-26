@@ -33,14 +33,20 @@ CREATION_FLAGS = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
 
 def show_console():
     if os.name == 'nt':
-        hwnd = ctypes.windll.kernel32.GetConsoleWindow()
+        kernel32 = ctypes.windll.kernel32
+        hwnd = kernel32.GetConsoleWindow()
         if hwnd:
             ctypes.windll.user32.ShowWindow(hwnd, 5)
         else:
-            ctypes.windll.kernel32.AllocConsole()
+            kernel32.AllocConsole()
             sys.stdout = open("CONOUT$", "w", encoding="utf-8", errors="replace")
             sys.stderr = open("CONOUT$", "w", encoding="utf-8", errors="replace")
             sys.stdin = open("CONIN$", "r")
+
+        std_out = kernel32.GetStdHandle(-11)
+        mode = ctypes.c_ulong()
+        if kernel32.GetConsoleMode(std_out, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(std_out, mode.value | 0x0004)
 
 
 def get_unique_path(path: Path) -> Path:
@@ -135,13 +141,16 @@ def open_crop_gui(input_path: str, timestamp: float, rotation: int, current_crop
     root.title("Crop Video")
     root.configure(bg="#202020")
     root.attributes('-topmost', True)
-    root.resizable(False, False)
+    root.resizable(True, True)
 
     screen_w = root.winfo_screenwidth()
     screen_h = root.winfo_screenheight()
-
-    canvas_max_w = max(400, screen_w - 140)
-    canvas_max_h = max(300, screen_h - 220)
+    win_w = max(640, int(screen_w * 0.8))
+    win_h = max(480, int(screen_h * 0.8))
+    pos_x = max(0, (screen_w - win_w) // 2)
+    pos_y = max(0, (screen_h - win_h) // 2)
+    root.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
+    root.minsize(560, 400)
 
     if HAS_PIL:
         orig_image = Image.open(temp_frame)
@@ -152,60 +161,28 @@ def open_crop_gui(input_path: str, timestamp: float, rotation: int, current_crop
         orig_h = raw_photo.height()
         del raw_photo
 
-    scale = min(canvas_max_w / orig_w, canvas_max_h / orig_h)
-    disp_w = max(2, int(orig_w * scale))
-    disp_h = max(2, int(orig_h * scale))
+    scale = 1.0
+    disp_w = orig_w
+    disp_h = orig_h
+    img_x1 = 0
+    img_y1 = 0
+    img_x2 = orig_w
+    img_y2 = orig_h
 
-    if HAS_PIL:
-        resized_image = orig_image.resize((disp_w, disp_h), Image.Resampling.LANCZOS)
-        tk_img = ImageTk.PhotoImage(resized_image)
-    else:
-        scale_filter = list(v_filters)
-        scale_filter.append(f"scale={disp_w}:{disp_h}")
-        cmd_scale = [
-            FFMPEG_PATH, '-y', '-nostdin', '-v', 'error',
-            '-ss', str(timestamp),
-            '-i', str(input_path),
-            '-filter:v', ",".join(scale_filter),
-            '-frames:v', '1', '-c:v', 'png', temp_disp_frame
-        ]
-        subprocess.run(cmd_scale, creationflags=CREATION_FLAGS)
-        if os.path.exists(temp_disp_frame):
-            tk_img = tk.PhotoImage(file=temp_disp_frame)
-        else:
-            tk_img = tk.PhotoImage(file=temp_frame)
-
-    pad_x = 20
-    pad_y = 20
-    canvas_w = disp_w + (pad_x * 2)
-    canvas_h = disp_h + (pad_y * 2)
-
-    img_x1 = pad_x
-    img_y1 = pad_y
-    img_x2 = pad_x + disp_w
-    img_y2 = pad_y + disp_h
-
-    if current_crop:
-        cx, cy, cw, ch = current_crop
-        crop_x1 = img_x1 + int(cx * scale)
-        crop_y1 = img_y1 + int(cy * scale)
-        crop_x2 = crop_x1 + int(cw * scale)
-        crop_y2 = crop_y1 + int(ch * scale)
-    else:
-        crop_x1 = img_x1
-        crop_y1 = img_y1
-        crop_x2 = img_x2
-        crop_y2 = img_y2
+    crop_x1 = 0.0
+    crop_y1 = 0.0
+    crop_x2 = 0.0
+    crop_y2 = 0.0
 
     final_crop = current_crop
     active_ratio: float | None = None
     drag_mode: str | None = None
     start_mouse_x = 0
     start_mouse_y = 0
-    initial_crop = (crop_x1, crop_y1, crop_x2, crop_y2)
+    initial_crop = (0.0, 0.0, 0.0, 0.0)
 
     top_bar = tk.Frame(root, bg="#202020", pady=10)
-    top_bar.pack(fill="x")
+    top_bar.pack(side="top", fill="x")
 
     ratio_frame = tk.Frame(top_bar, bg="#202020")
     ratio_frame.pack(side="left", padx=15)
@@ -221,15 +198,21 @@ def open_crop_gui(input_path: str, timestamp: float, rotation: int, current_crop
         ("3:2", 3.0 / 2.0),
     ]
 
-    canvas = tk.Canvas(root, width=canvas_w, height=canvas_h, bg="#181818", highlightthickness=0)
-    canvas.pack(padx=10, pady=5)
-    canvas.create_image(img_x1, img_y1, anchor="nw", image=tk_img)
-
     bottom_bar = tk.Frame(root, bg="#202020", pady=10)
-    bottom_bar.pack(fill="x")
+    bottom_bar.pack(side="bottom", fill="x")
 
     res_label = tk.Label(bottom_bar, text="", fg="#aaaaaa", bg="#202020", font=("Segoe UI", 9))
     res_label.pack(side="left", padx=15)
+
+    canvas = tk.Canvas(root, bg="#181818", highlightthickness=0)
+    canvas.pack(side="top", fill="both", expand=True, padx=10, pady=5)
+
+    tk_img = None
+    canvas_img_id = None
+    resize_job = None
+    last_canvas_w = 0
+    last_canvas_h = 0
+    initialized = False
 
     def draw_crop_overlay():
         nonlocal crop_x1, crop_y1, crop_x2, crop_y2
@@ -277,22 +260,130 @@ def open_crop_gui(input_path: str, timestamp: float, rotation: int, current_crop
         real_h -= real_h % 2
         res_label.config(text=f"Selected: {real_w} × {real_h} px")
 
+    def update_canvas_size(c_width: int, c_height: int):
+        nonlocal scale, disp_w, disp_h, img_x1, img_y1, img_x2, img_y2
+        nonlocal crop_x1, crop_y1, crop_x2, crop_y2, tk_img, canvas_img_id
+        nonlocal last_canvas_w, last_canvas_h, initialized, drag_mode
+
+        if not root.winfo_exists() or c_width <= 10 or c_height <= 10:
+            return
+
+        drag_mode = None
+        old_scale = scale
+        old_img_x1 = img_x1
+        old_img_y1 = img_y1
+
+        pad = 20
+        avail_w = max(10, c_width - (pad * 2))
+        avail_h = max(10, c_height - (pad * 2))
+
+        new_scale = min(avail_w / orig_w, avail_h / orig_h)
+        new_disp_w = max(2, int(orig_w * new_scale))
+        new_disp_h = max(2, int(orig_h * new_scale))
+
+        new_img_x1 = (c_width - new_disp_w) // 2
+        new_img_y1 = (c_height - new_disp_h) // 2
+        new_img_x2 = new_img_x1 + new_disp_w
+        new_img_y2 = new_img_y1 + new_disp_h
+
+        if initialized and old_scale > 0:
+            rel_x1 = (crop_x1 - old_img_x1) / old_scale
+            rel_y1 = (crop_y1 - old_img_y1) / old_scale
+            rel_x2 = (crop_x2 - old_img_x1) / old_scale
+            rel_y2 = (crop_y2 - old_img_y1) / old_scale
+
+            crop_x1 = new_img_x1 + rel_x1 * new_scale
+            crop_y1 = new_img_y1 + rel_y1 * new_scale
+            crop_x2 = new_img_x1 + rel_x2 * new_scale
+            crop_y2 = new_img_y1 + rel_y2 * new_scale
+        else:
+            if current_crop:
+                cx, cy, cw, ch = current_crop
+                crop_x1 = new_img_x1 + cx * new_scale
+                crop_y1 = new_img_y1 + cy * new_scale
+                crop_x2 = crop_x1 + cw * new_scale
+                crop_y2 = crop_y1 + ch * new_scale
+            else:
+                crop_x1 = new_img_x1
+                crop_y1 = new_img_y1
+                crop_x2 = new_img_x2
+                crop_y2 = new_img_y2
+            initialized = True
+
+        scale = new_scale
+        disp_w = new_disp_w
+        disp_h = new_disp_h
+        img_x1 = new_img_x1
+        img_y1 = new_img_y1
+        img_x2 = new_img_x2
+        img_y2 = new_img_y2
+        last_canvas_w = c_width
+        last_canvas_h = c_height
+
+        crop_x1 = max(img_x1, min(img_x2, crop_x1))
+        crop_y1 = max(img_y1, min(img_y2, crop_y1))
+        crop_x2 = max(img_x1, min(img_x2, crop_x2))
+        crop_y2 = max(img_y1, min(img_y2, crop_y2))
+
+        if HAS_PIL:
+            resized_image = orig_image.resize((disp_w, disp_h), Image.Resampling.BILINEAR)
+            tk_img = ImageTk.PhotoImage(resized_image)
+        else:
+            scale_filter = list(v_filters)
+            scale_filter.append(f"scale={disp_w}:{disp_h}")
+            cmd_scale = [
+                FFMPEG_PATH, '-y', '-nostdin', '-v', 'error',
+                '-ss', str(timestamp),
+                '-i', str(input_path),
+                '-filter:v', ",".join(scale_filter),
+                '-frames:v', '1', '-c:v', 'png', temp_disp_frame
+            ]
+            subprocess.run(cmd_scale, creationflags=CREATION_FLAGS)
+            if os.path.exists(temp_disp_frame):
+                tk_img = tk.PhotoImage(file=temp_disp_frame)
+            else:
+                tk_img = tk.PhotoImage(file=temp_frame)
+
+        if canvas_img_id is None:
+            canvas_img_id = canvas.create_image(img_x1, img_y1, anchor="nw", image=tk_img)
+        else:
+            canvas.coords(canvas_img_id, img_x1, img_y1)
+            canvas.itemconfig(canvas_img_id, image=tk_img)
+
+        draw_crop_overlay()
+
+    def on_canvas_configure(event):
+        nonlocal resize_job
+        if event.width <= 10 or event.height <= 10:
+            return
+        if event.width == last_canvas_w and event.height == last_canvas_h:
+            return
+        if resize_job is not None:
+            try:
+                root.after_cancel(resize_job)
+            except Exception:
+                pass
+        resize_job = root.after(40, lambda: update_canvas_size(event.width, event.height))
+
+    canvas.bind("<Configure>", on_canvas_configure)
+
     def apply_aspect_ratio(ratio: float | None):
         nonlocal crop_x1, crop_y1, crop_x2, crop_y2, active_ratio
         active_ratio = ratio
         for name, btn in ratio_buttons.items():
-            if (name == "Free" and ratio is None) or (name != "Free" and ratio is not None and ratios[list(ratio_buttons.keys()).index(name)][1] == ratio):
+            btn_ratio = ratios[list(ratio_buttons.keys()).index(name)][1]
+            if (ratio is None and btn_ratio is None) or (ratio is not None and btn_ratio is not None and abs(btn_ratio - ratio) < 1e-4):
                 btn.configure(bg="#0078d4", fg="#ffffff")
             else:
                 btn.configure(bg="#2d2d2d", fg="#cccccc")
 
-        if ratio is not None:
+        if ratio is not None and disp_w > 0 and disp_h > 0:
             center_x = (crop_x1 + crop_x2) / 2
             center_y = (crop_y1 + crop_y2) / 2
             cur_w = crop_x2 - crop_x1
             cur_h = crop_y2 - crop_y1
 
-            if cur_w / cur_h > ratio:
+            if cur_h <= 0 or cur_w / cur_h > ratio:
                 new_h = cur_h
                 new_w = new_h * ratio
             else:
@@ -447,7 +538,7 @@ def open_crop_gui(input_path: str, timestamp: float, rotation: int, current_crop
                     nw = ix2 - img_x1
                     nh = nw / r
                 if iy1 + nh > img_y2:
-                    nh = img_y2 - iy1
+                    nh = iy2 - img_y1
                     nw = nh * r
                 crop_x1 = ix2 - max(min_size, nw)
                 crop_y2 = iy1 + max(min_size / r, nh)
@@ -490,7 +581,7 @@ def open_crop_gui(input_path: str, timestamp: float, rotation: int, current_crop
     canvas.bind("<ButtonRelease-1>", on_mouse_release)
 
     def on_reset():
-        nonlocal crop_x1, crop_y1, crop_x2, crop_y2, active_ratio
+        nonlocal crop_x1, crop_y1, crop_x2, crop_y2
         crop_x1 = img_x1
         crop_y1 = img_y1
         crop_x2 = img_x2
@@ -550,11 +641,12 @@ def open_crop_gui(input_path: str, timestamp: float, rotation: int, current_crop
     root.bind("<Escape>", lambda e: on_cancel())
 
     root.update_idletasks()
-    win_w = canvas_w + 20
-    win_h = canvas_h + 120
-    pos_x = max(0, (screen_w - win_w) // 2)
-    pos_y = max(0, (screen_h - win_h) // 2)
-    root.geometry(f"+{pos_x}+{pos_y}")
+    init_cw = canvas.winfo_width()
+    init_ch = canvas.winfo_height()
+    if init_cw > 10 and init_ch > 10:
+        update_canvas_size(init_cw, init_ch)
+    else:
+        update_canvas_size(win_w - 20, win_h - 130)
 
     apply_aspect_ratio(None)
     root.mainloop()
@@ -567,7 +659,6 @@ def open_crop_gui(input_path: str, timestamp: float, rotation: int, current_crop
                 pass
 
     return final_crop
-
 
 def preview_and_cut(input_path, output_path):
     import mpv
@@ -613,6 +704,7 @@ def preview_and_cut(input_path, output_path):
     webp_scale = 'original'
     webp_quality = 70
     webp_compression = 6
+    webp_loop = True
 
     def update_overlay():
         if active_menu == 'encode':
@@ -651,13 +743,15 @@ def preview_and_cut(input_path, output_path):
         elif active_menu == 'webp':
             fps_disp = f"{webp_fps} fps" if webp_fps != 'original' else "Original"
             scale_disp = "Original" if webp_scale == 'original' else (f"{webp_scale}px" if webp_scale == '800' else f"{webp_scale}p")
+            loop_checkbox = "[*]" if webp_loop else "[ ]"
             lines = [
                 "=== WEBP MENU ===",
                 f"[1] FPS: {fps_disp} >",
                 f"[2] Scale: {scale_disp} >",
                 f"[3] Quality (q:v): {webp_quality} >",
                 f"[4] Compression: {webp_compression} >",
-                "[5] Export WebP Now",
+                f"[5] Infinite Loop: {loop_checkbox}",
+                "[6] Export WebP Now",
                 "[Esc] Close WebP Menu"
             ]
         elif active_menu == 'webp_fps':
@@ -990,7 +1084,7 @@ def preview_and_cut(input_path, output_path):
 
     @player.on_key_press('5')
     def select_five():
-        nonlocal active_menu, speed_factor, webp_fps, webp_scale, webp_quality, webp_compression
+        nonlocal active_menu, speed_factor, webp_fps, webp_scale, webp_quality, webp_compression, webp_loop
         if active_menu == 'options':
             active_menu = 'webp'
             update_overlay()
@@ -999,7 +1093,8 @@ def preview_and_cut(input_path, output_path):
             active_menu = 'options'
             update_overlay()
         elif active_menu == 'webp':
-            trigger_cut('webp')
+            webp_loop = not webp_loop
+            update_overlay()
         elif active_menu == 'webp_fps':
             webp_fps = 30
             active_menu = 'webp'
@@ -1024,6 +1119,8 @@ def preview_and_cut(input_path, output_path):
             speed_factor = 1.50
             active_menu = 'options'
             update_overlay()
+        elif active_menu == 'webp':
+            trigger_cut('webp')
         elif active_menu == 'webp_fps':
             webp_fps = 'original'
             active_menu = 'webp'
@@ -1137,7 +1234,7 @@ def preview_and_cut(input_path, output_path):
             '-lossless', '0',
             '-compression_level', str(webp_compression),
             '-q:v', str(webp_quality),
-            '-loop', '1',
+            '-loop', '1' if webp_loop else '0',
             '-an'
         ])
 
