@@ -635,17 +635,26 @@ class GeminiManager:
 		try:
 			self.current_cache = self.client.caches.create(
 				model=self.config.current_model,
-				config=types.CreateContextCacheConfig(
-					contents=[cache_text],
+				config=types.CreateCachedContentConfig(
+					contents=[
+						{
+							"role": "user",
+							"parts": [
+								{"text": cache_text}
+							]
+						}
+					],
 					ttl="300s"
 				)
 			)
 			self.current_cache_signature = cache_signature
 			self.current_cache_status = f"Active ({self.current_cache.name})"
-		except Exception:
+		except Exception as error:
 			self.current_cache = None
 			self.current_cache_signature = cache_signature
-			self.current_cache_status = f"Cache creation failed ({cache_tokens:,}/{cache_min_tokens:,} est. tokens)"
+			self.current_cache_status = (
+				f"Cache creation failed ({cache_tokens:,}/{cache_min_tokens:,} est. tokens): {error}"
+			)
 
 	def get_cache_stats(self) -> dict:
 		session = self.chat_sessions.get(self.current_session_id, {})
@@ -832,6 +841,12 @@ class GeminiManager:
 						finish_reason = getattr(response.candidates[0], 'finish_reason', "UNKNOWN") if getattr(response,
 						                                                                                       'candidates',
 						                                                                                       None) else "UNKNOWN"
+						# If finish_reason is empty/falsy, it's a refusal - don't retry
+						if not finish_reason or finish_reason == "":
+							error_msg = "API refused the request"
+							self._record_interaction(text, f"[API Error: {error_msg}]")
+							callback(None, error_msg)
+							return
 						raise RuntimeError(f"API returned empty response. Finish Reason: {finish_reason}")
 
 					response_text = Formatter.format_quotes(response.text)
@@ -1110,8 +1125,18 @@ class ChatUI:
 		self._build_chat_area()
 		self._build_image_panel()
 
-		self.sizegrip = ttk.Sizegrip(self.main_frame)
+		self.sizegrip = tk.Canvas(
+			self.main_frame,
+			width=18,
+			height=18,
+			bg=self.theme.bg_main,
+			highlightthickness=0,
+			bd=0,
+			cursor="size_nw_se",
+			takefocus=False
+		)
 		self.sizegrip.place(relx=1.0, rely=1.0, anchor=tk.SE)
+		self._draw_resize_grip()
 
 	def _build_top_bar(self) -> None:
 		self.top_bar = tk.Frame(self.main_frame, bg=self.theme.bg_panel, height=30)
@@ -1574,6 +1599,9 @@ class ChatUI:
 			self.text_display.tag_configure("ai_loading", foreground=self.theme.fg_accent, spacing3=4)
 			self.text_display.tag_configure("green", foreground=self.theme.fg_green)
 			self.text_display.tag_configure("grey", foreground=self.theme.fg_grey)
+		if getattr(self, "sizegrip", None) and self.sizegrip.winfo_exists():
+			self.sizegrip.configure(bg=self.theme.bg_main)
+			self._draw_resize_grip()
 		# Apply theme to toggle tooltip if it exists
 		if getattr(self, '_toggle_tooltip', None) and self._toggle_tooltip.winfo_exists():
 			self._toggle_tooltip.configure(bg=self.theme.bg_panel, fg=self.theme.fg_muted)
@@ -1811,6 +1839,28 @@ class ChatUI:
 		new_width = max(600, self._resize_data["width"] + (event.x_root - self._resize_data["x"]))
 		new_height = max(400, self._resize_data["height"] + (event.y_root - self._resize_data["y"]))
 		self.root.geometry(f"{new_width}x{new_height}")
+
+	def _draw_resize_grip(self) -> None:
+		if not getattr(self, "sizegrip", None) or not self.sizegrip.winfo_exists():
+			return
+
+		self.sizegrip.delete("all")
+		square = 2
+		gap = 1
+		rows = 5
+		color = self.theme.fg_muted
+
+		for row in range(rows):
+			y1 = 2 + row * (square + gap)
+			x_start = 18 - 2 - (row + 1) * (square + gap)
+			for col in range(row + 1):
+				x1 = x_start + col * (square + gap)
+				self.sizegrip.create_rectangle(
+					x1, y1, x1 + square, y1 + square,
+					fill=color,
+					outline=color,
+					tags="grip"
+				)
 
 	def toggle_sidebar(self, _: Any = None) -> None:
 		if self.sidebar_visible:
