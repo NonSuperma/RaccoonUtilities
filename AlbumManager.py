@@ -128,8 +128,6 @@ def main():
 	init(autoreset=True)
 
 	try:
-
-
 		choices_description = (
 			f'{Fore.LIGHTCYAN_EX}'
 			'-----------------------------------------------------------------------------------------------------------'
@@ -261,14 +259,112 @@ def main():
 							shutil.rmtree(temp_folder_path)
 
 						case 'mp3':
-							print(f'\n{Fore.LIGHTGREEN_EX}MP3 -> MP4{Fore.RESET}')
+							print(f'{INFO} MP3 -> MP4 (copy audio)')
+
+							folder_name = folder_path.name
+							album_name = ask_album_name(folder_name)
+
+							print(f'{INFO} Album filename chosen: {Fore.LIGHTBLUE_EX}"{album_name}"{Fore.RESET}\n')
+
+							ffmpeg_track_list_file_path = Path.joinpath(temp_folder_path, 'file_list.txt')
+
+							with open(ffmpeg_track_list_file_path, 'w+', encoding='utf-8') as file:
+								for track_path in track_paths:
+									escaped_path = str(track_path.as_posix()).replace("'", r"'\''")
+									file.write(f"file '{escaped_path}'\n")
+
+							mp4_output_path = folder_path / (album_name + '.mp4')
+							total_duration = sum(float(td['format']['duration']) for td in tracks_data)
+
+							cmd = [FFMPEG_PATH, '-y', '-nostdin',
+								   '-v', 'error',
+								   '-loop', '1',
+								   '-framerate', '25',
+								   '-i', str(cover_path),
+								   '-f', 'concat',
+								   '-safe', '0',
+								   '-i', str(ffmpeg_track_list_file_path),
+								   '-map', '0:v:0',
+								   '-map', '1:a:0',
+								   '-c:v', 'libx264',
+								   '-tune', 'stillimage',
+								   '-c:a', 'copy',
+								   '-fflags', '+genpts',
+								   '-avoid_negative_ts', 'make_zero',
+								   '-pix_fmt', 'yuv420p',
+								   '-t', str(total_duration),
+								   '-movflags', '+faststart',
+								   str(mp4_output_path)]
+
+							print(f'{Fore.LIGHTYELLOW_EX}Encoding...{Fore.RESET}', end='', flush=True)
+							try:
+								subprocess.run(
+									cmd,
+									capture_output=False,
+									text=True,
+									check=True
+								)
+							except subprocess.CalledProcessError as e:
+								ask_exit(f"{Fore.RED}Error running ffmpeg:{Style.RESET_ALL}\n{e.stderr}", 30)
+							finally:
+								print(f'{mvb_clrln}{Fore.LIGHTGREEN_EX}Done!{Fore.RESET}\n')
+
+							shutil.rmtree(temp_folder_path)
 
 						case 'ogg':
 							print(f'{Fore.LIGHTGREEN_EX}OGG -> MP4{Fore.RESET}')
 
 						case _:
-							print(
-								f'{Fore.LIGHTYELLOW_EX}[Warning] Unaccounted audio file format. May produce unexpected results\n{Fore.RESET}')
+							print(f'{INFO} {format_name.upper()} -> MP4 (copy audio)')
+
+							folder_name = folder_path.name
+							album_name = ask_album_name(folder_name)
+
+							print(f'{INFO} Album filename chosen: {Fore.LIGHTBLUE_EX}"{album_name}"{Fore.RESET}\n')
+
+							ffmpeg_track_list_file_path = Path.joinpath(temp_folder_path, 'file_list.txt')
+
+							with open(ffmpeg_track_list_file_path, 'w+', encoding='utf-8') as file:
+								for track_path in track_paths:
+									escaped_path = str(track_path.as_posix()).replace("'", r"'\''")
+									file.write(f"file '{escaped_path}'\n")
+
+							mp4_output_path = folder_path / (album_name + '.mp4')
+
+							total_duration = sum(float(td['format']['duration']) for td in tracks_data)
+
+							cmd = [FFMPEG_PATH, '-y', '-nostdin',
+								   '-v', 'error',
+								   '-loop', '1',
+								   '-framerate', '1',
+								   '-i', str(cover_path),
+								   '-f', 'concat',
+								   '-safe', '0',
+								   '-i', str(ffmpeg_track_list_file_path),
+								   '-map', '0:v:0',
+								   '-map', '1:a:0',
+								   '-c:v', 'libx264',
+								   '-tune', 'stillimage',
+								   '-c:a', 'copy',
+								   '-pix_fmt', 'yuv420p',
+								   '-t', str(total_duration),
+								   '-movflags', '+faststart',
+								   str(mp4_output_path)]
+
+							print(f'{Fore.LIGHTYELLOW_EX}Encoding...{Fore.RESET}', end='', flush=True)
+							try:
+								subprocess.run(
+									cmd,
+									capture_output=False,
+									text=True,
+									check=True
+								)
+							except subprocess.CalledProcessError as e:
+								ask_exit(f"{Fore.RED}Error running ffmpeg:{Style.RESET_ALL}\n{e.stderr}", 30)
+							finally:
+								print(f'{mvb_clrln}{Fore.LIGHTGREEN_EX}Done!{Fore.RESET}\n')
+
+							shutil.rmtree(temp_folder_path)
 
 			case '2':
 				track_paths = win_files_path('Tracks', 'audio')
@@ -479,12 +575,12 @@ def main():
 											 f'{e.stderr}', 30)
 
 						case 'opus':
-								print(f'{INFO} OPUS -> MP4')
+								print(f'{INFO} OPUS -> WebM')
 								for index, track_path in enumerate(track_paths, start=1):
 									mp4_folder_output_path = folder_path / 'mp4'
 									mp4_folder_output_path.mkdir(exist_ok=True)
 
-									mp4_output_path = mp4_folder_output_path / track_path.with_suffix('.mp4').name
+									webm_output_path = mp4_folder_output_path / track_path.with_suffix('.webm').name
 
 									track_duration = tracks_data[index - 1]['format']['duration']
 
@@ -497,12 +593,12 @@ def main():
 										   '-map', '0:v:0',
 										   '-map', '1:a:0',
 										   '-c:v', 'libx264',
+										   '-profile:v', 'high',
 										   '-tune', 'stillimage',
 										   '-c:a', 'copy',
 										   '-pix_fmt', 'yuv420p',
 										   '-t', str(track_duration),
-										   '-movflags', '+faststart',
-										   str(mp4_output_path)]
+										   str(webm_output_path)]
 
 									print(f'{mvb_clrln}{Fore.LIGHTYELLOW_EX}Encoding... ({index}/{len(track_paths)})',
 										  end='',
@@ -513,8 +609,42 @@ def main():
 										ask_exit(f'\n\n{Fore.RED}Error running ffmpeg!{Fore.RESET}:\n'
 												 f'{e.stderr}', 30)
 
-						case '_':
-							...
+						case _:
+							format_name = format_names[0]
+							print(f'{INFO} {format_name.upper()} -> MP4 (copy audio)')
+
+							for index, track_path in enumerate(track_paths, start=1):
+								mp4_folder_output_path = folder_path / 'mp4'
+								mp4_folder_output_path.mkdir(exist_ok=True)
+
+								mp4_output_path = mp4_folder_output_path / track_path.with_suffix('.mp4').name
+
+								track_duration = tracks_data[index - 1]['format']['duration']
+
+								cmd = [FFMPEG_PATH, '-y', '-nostdin',
+									   '-v', 'error',
+									   '-loop', '1',
+									   '-framerate', '1',
+									   '-i', str(cover_path),
+									   '-i', str(track_path),
+									   '-map', '0:v:0',
+									   '-map', '1:a:0',
+									   '-c:v', 'libx264',
+									   '-tune', 'stillimage',
+									   '-c:a', 'copy',
+									   '-pix_fmt', 'yuv420p',
+									   '-t', str(track_duration),
+									   '-movflags', '+faststart',
+									   str(mp4_output_path)]
+
+								print(f'{mvb_clrln}{Fore.LIGHTYELLOW_EX}Encoding... ({index}/{len(track_paths)})',
+									  end='',
+									  flush=True)
+								try:
+									subprocess.run(cmd, check=True, text=True, capture_output=True)
+								except subprocess.CalledProcessError as e:
+									ask_exit(f'\n\n{Fore.RED}Error running ffmpeg!{Fore.RESET}:\n'
+											 f'{e.stderr}', 30)
 
 				shutil.rmtree(temp_folder_path)
 				ask_exit(f'{mvb_clrln}{Fore.LIGHTGREEN_EX}Done!{Fore.RESET}')
